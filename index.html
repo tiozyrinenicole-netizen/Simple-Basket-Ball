@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Street Hoops — Simple Basketball Game</title>
+<style>
+  :root{
+    --bg:#0b1220;
+    --court:#ecf0f1;
+    --wood:#d9a066;
+    --rim:#c62828;
+    --net:#ffffff;
+    --ball:#f76b1c;
+    --ui-bg:rgba(255,255,255,0.06);
+  }
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,#071226 0%, #0b1220 100%);font-family:system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial;color:#fff;display:flex;align-items:center;justify-content:center;padding:18px}
+  .wrap{width:100%;max-width:980px}
+  header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+  h1{font-size:20px;margin:0;color:var(--court)}
+  .controls{display:flex;gap:10px;align-items:center}
+  button{background:var(--ui-bg);border:1px solid rgba(255,255,255,0.06);color:#fff;padding:8px 12px;border-radius:8px;cursor:pointer}
+  #hud{display:flex;gap:14px;align-items:center;font-weight:600}
+  canvas{display:block;width:100%;height:auto;border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,0.6)}
+  .tips{margin-top:8px;color:rgba(255,255,255,0.75);font-size:13px;text-align:center}
+  footer{margin-top:10px;text-align:center;color:rgba(255,255,255,0.5);font-size:12px}
+  @media (max-width:520px){ h1{font-size:16px} button{padding:7px 10px} }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Street Hoops</h1>
+      <div class="controls">
+        <div id="hud">
+          <div>Score: <span id="score">0</span></div>
+          <div>Time: <span id="time">60</span>s</div>
+          <div>Made: <span id="made">0</span></div>
+        </div>
+        <button id="restart">Restart</button>
+      </div>
+    </header>
+
+    <canvas id="game" width="900" height="560"></canvas>
+    <div class="tips">Click & drag the ball (or touch) then release to shoot. Pull farther for stronger shots.</div>
+    <footer>Built with plain HTML5 canvas — clean & simple.</footer>
+  </div>
+
+<script>
+/*
+  Street Hoops — Simple basketball shooting game
+  Controls: click/touch & drag on the ball; release to shoot.
+  Physics: basic gravity + collision with rim/backboard detection.
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const scoreEl = document.getElementById('score');
+const timeEl = document.getElementById('time');
+const madeEl = document.getElementById('made');
+const restartBtn = document.getElementById('restart');
+
+let W = canvas.width, H = canvas.height;
+
+// Game state
+let state = {
+  score: 0,
+  made: 0,
+  time: 60, // seconds
+  running: true,
+  lastTick: performance.now()
+};
+
+// Court / hoop geometry (positioned relative to canvas size)
+function layout() {
+  W = canvas.width = canvas.clientWidth * devicePixelRatio;
+  H = canvas.height = Math.round(canvas.clientHeight * devicePixelRatio || 560 * devicePixelRatio);
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.scale(devicePixelRatio, devicePixelRatio);
+}
+function initSizes(){
+  // use CSS-render size for drawing scale
+  canvas.style.height = (Math.round(560 * (canvas.clientWidth / 900))) + 'px';
+  canvas.width = 900;
+  canvas.height = 560;
+  layout();
+}
+initSizes();
+window.addEventListener('resize', ()=>{
+  initSizes();
+});
+
+const court = {
+  floorY: 450, // y of court floor
+  ballStart: { x: 160, y: 380 }
+};
+
+// Hoop parameters
+let hoop = {
+  x: 700,    // backboard x
+  y: 220,    // hoop center y
+  rimRadius: 36, // half width of rim (opening edge)
+  rimThickness: 6,
+  backboardW: 8,
+  backboardH: 120,
+  netH: 40
+};
+
+// Ball
+const ballRadius = 16;
+let ball = {
+  x: court.ballStart.x,
+  y: court.ballStart.y,
+  vx: 0,
+  vy: 0,
+  r: ballRadius,
+  rolling: false,
+  held: false
+};
+
+// Input drag
+let dragging = {
+  active: false,
+  startX: 0, startY: 0,
+  curX: 0, curY: 0
+};
+
+// Physics
+const gravity = 0.5;
+const restitution = 0.72; // bounce damping
+
+// Timer
+let timerId = null;
+
+// Utilities
+function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+
+// Reset game
+function resetGame() {
+  state.score = 0;
+  state.made = 0;
+  state.time = 60;
+  state.running = true;
+  ball.x = court.ballStart.x;
+  ball.y = court.ballStart.y;
+  ball.vx = 0; ball.vy = 0; ball.held = false;
+  scoreEl.textContent = state.score;
+  timeEl.textContent = state.time;
+  madeEl.textContent = state.made;
+  if(timerId) cancelAnimationFrame(timerId);
+  lastFrame = performance.now();
+  requestAnimationFrame(loop);
+  // start countdown
+  lastTick = performance.now();
+}
+
+// Check if point is inside ball
+function hitBall(px, py){
+  const dx = px - ball.x;
+  const dy = py - ball.y;
+  return dx*dx + dy*dy <= ball.r*ball.r;
+}
+
+// Convert client coords to canvas coords (CSS pixels)
+function getCanvasPos(evt){
+  const rect = canvas.getBoundingClientRect();
+  const isTouch = evt.touches && evt.touches[0];
+  const clientX = isTouch ? evt.touches[0].clientX : evt.clientX;
+  const clientY = isTouch ? evt.touches[0].clientY : evt.clientY;
+  const x = (clientX - rect.left) * (canvas.width / rect.width) / devicePixelRatio;
+  const y = (clientY - rect.top) * (canvas.height / rect.height) / devicePixelRatio;
+  return { x, y };
+}
+
+// Input handlers
+canvas.addEventListener('mousedown', (e) => {
+  const p = getCanvasPos(e);
+  if(hitBall(p.x, p.y)){
+    dragging.active = true;
+    dragging.startX = p.x; dragging.startY = p.y;
+    dragging.curX = p.x; dragging.curY = p.y;
+    ball.held = true;
+    ball.vx = 0; ball.vy = 0;
+  }
+});
+canvas.addEventListener('mousemove', (e) => {
+  if(!dragging.active) return;
+  const p = getCanvasPos(e);
+  dragging.curX = p.x; dragging.curY = p.y;
+});
+canvas.addEventListener('mouseup', (e) => {
+  if(!dragging.active) return;
+  const p = getCanvasPos(e);
+  dragging.curX = p.x; dragging.curY = p.y;
+  shootFromDrag();
+});
+canvas.addEventListener('mouseleave', (e) => {
+  if(dragging.active) shootFromDrag();
+});
+
+// touch support
+canvas.addEventListener('touchstart', (e) => { e.preventDefault(); const p = getCanvasPos(e); if(hitBall(p.x,p.y)){ dragging.active = true; dragging.startX = p.x; dragging.startY = p.y; dragging.curX = p.x; dragging.curY = p.y; ball.held = true; ball.vx = 0; ball.vy = 0; } }, {passive:false});
+canvas.addEventListener('touchmove', (e) => { if(!dragging.active) return; e.preventDefault(); const p = getCanvasPos(e); dragging.curX = p.x; dragging.curY = p.y; }, {passive:false});
+canvas.addEventListener('touchend', (e) => { if(!dragging.active) return; e.preventDefault(); shootFromDrag(); }, {passive:false});
+
+// Shooting logic: set ball velocity based on drag vector
+function shootFromDrag(){
+  dragging.active = false;
+  if(!ball.held) return;
+  // dx, dy from start to release: pulling backward, so velocity is opposite
+  let dx = dragging.curX - dragging.startX;
+  let dy = dragging.curY - dragging.startY;
+  // direction = from release toward start
+  const power = Math.hypot(dx, dy);
+  if(power < 6){
+    // small flick -> gentle pop
+    ball.vx = 0; ball.vy = -4;
+  } else {
+    // strength / scaling
+    const scale = 0.15; // tuning constant
+    ball.vx = -dx * scale;
+    ball.vy = -dy * scale;
+    // clamp
+    ball.vx = clamp(ball.vx, -18, 18);
+    ball.vy = clamp(ball.vy, -22, -6);
+  }
+  ball.held = false;
+}
+
+// Collision with floor and simple rolling friction
+function applyFloorCollision() {
+  if(ball.y + ball.r > court.floorY){
+    ball.y = court.floorY - ball.r;
+    if(Math.abs(ball.vy) > 1.0){
+      ball.vy = -ball.vy * restitution;
+    } else {
+      ball.vy = 0;
+    }
+    // friction
+    ball.vx *= 0.96;
+    if(Math.abs(ball.vx) < 0.03) ball.vx = 0;
+  }
+}
+
+// Backboard and rim collision and scoring detection
+let inNetState = { passedTop: false, scored: false };
+
+// Helper: detect if ball passes through rim opening (from above)
+function checkScored(prevY) {
+  // Consider scoring when ball passes downward through gap defined by rim opening (x-range)
+  const rimLeft = hoop.x - hoop.rimRadius;
+  const rimRight = hoop.x + hoop.rimRadius;
+  const rimY = hoop.y + (hoop.rimThickness/2); // approximate rim center vertical
+  // ball passed from above to below rim Y and horizontally inside rim opening
+  if(prevY < rimY && ball.y >= rimY){
+    if(ball.x > rimLeft + 6 && ball.x < rimRight - 6){ // small inset to prevent grazes
+      // it's a candidate; set passedTop flag
+      inNetState.passedTop = true;
+    }
+  }
+  // If ball goes below rim and then back up, count as made
+  if(inNetState.passedTop && !inNetState.scored){
+    // if ball left the net area downward and didn't hit rim sides (we'll simplify)
+    // we detect a scoring if ball.y goes > rimY + hoop.netH and center x remains roughly inside
+    if(ball.y > rimY + hoop.netH && ball.vy > 0){
+      if(ball.x > rimLeft + 8 && ball.x < rimRight - 8){
+        inNetState.scored = true;
+        state.score += 2;
+        state.made += 1;
+        scoreEl.textContent = state.score;
+        madeEl.textContent = state.made;
+        // small "nice" bounce
+        ball.vy = -6;
+        ball.vx *= 0.6;
+        // visual cue can be added
+      }
+    }
+  }
+  // reset flags if ball moves far away above rim
+  if(ball.y < rimY - 40){
+    inNetState.passedTop = false;
+    inNetState.scored = false;
+  }
+}
+
+// Rim collisions (simple): if ball hits rim sides (left/right) or top (backboard area), bounce
+function rimCollision() {
+  const rimLeft = hoop.x - hoop.rimRadius;
+  const rimRight = hoop.x + hoop.rimRadius;
+  const rimTop = hoop.y;
+  const rimBottom = hoop.y + hoop.rimThickness;
+
+  // approximate rim as a thin rectangle ring at hoop.x +/- rimRadius
+  // collide with left vertical rim segment
+  const leftRimX = rimLeft;
+  const rightRimX = rimRight;
+  const rimYTop = rimTop;
+  const rimYBottom = rimBottom + 2;
+
+  // left
+  if(ball.x - ball.r < leftRimX && ball.x - ball.r > leftRimX - 10 && ball.y > rimYTop && ball.y < rimYBottom + 30){
+    // bounce off left
+    ball.x = leftRimX + ball.r + 1;
+    ball.vx = Math.abs(ball.vx) * 0.6;
+  }
+  // right
+  if(ball.x + ball.r > rightRimX && ball.x + ball.r < rightRimX + 10 && ball.y > rimYTop && ball.y < rimYBottom + 30){
+    ball.x = rightRimX - ball.r - 1;
+    ball.vx = -Math.abs(ball.vx) * 0.6;
+  }
+  // top/backboard collision (small)
+  const backboardX = hoop.x + hoop.rimRadius + 8;
+  const bbLeft = backboardX;
+  const bbRight = backboardX + hoop.backboardW;
+  const bbTop = hoop.y - hoop.backboardH/2;
+  const bbBottom = hoop.y + hoop.backboardH/2;
+  if(ball.x + ball.r > bbLeft && ball.x - ball.r < bbRight && ball.y > bbTop && ball.y < bbBottom){
+    // simple horizontal bounce to the left
+    ball.x = bbLeft - ball.r - 1;
+    ball.vx = -Math.abs(ball.vx) * 0.5;
+    ball.vy *= 0.8;
+  }
+}
+
+// Backboard appearance uses the backboardX from rimCollision
+function rimRectangles() {
+  const rimLeft = hoop.x - hoop.rimRadius;
+  const rimRight = hoop.x + hoop.rimRadius;
+  return { rimLeft, rimRight };
+}
+
+// Draw functions
+function drawCourt() {
+  // ground / court floor
+  ctx.fillStyle = '#0f1724';
+  ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight);
+
+  // court wood rectangle
+  ctx.fillStyle = '#1b2b3a';
+  const cw = canvas.clientWidth - 40;
+  const ch = 120;
+  const cx = 20;
+  const cy = court.floorY;
+  ctx.fillStyle = '#0f1724';
+  ctx.fillRect(0, cy + 40, canvas.clientWidth, canvas.clientHeight - cy - 40);
+
+  // court paint (simple)
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(0, cy - 40, canvas.clientWidth, 6);
+}
+
+function drawHoop() {
+  // coordinates are based on canvas CSS pixel coords (not DPI)
+  const scale = canvas.clientWidth / 900;
+  const centerX = hoop.x * scale;
+  const centerY = hoop.y * scale;
+
+  // backboard
+  const backboardX = centerX + hoop.rimRadius * scale + 6;
+  const backboardW = hoop.backboardW * scale;
+  const backboardH = hoop.backboardH * scale;
+  ctx.fillStyle = '#e9eef2';
+  ctx.fillRect(backboardX, centerY - backboardH/2, backboardW, backboardH);
+
+  // rim
+  ctx.fillStyle = '--rim';
+  ctx.strokeStyle = '#c62828';
+  ctx.lineWidth = hoop.rimThickness * scale;
+  ctx.beginPath();
+  ctx.arc(centerX, centerY, hoop.rimRadius * scale, Math.PI * 0.05, Math.PI * 0.95);
+  ctx.stroke();
+
+  // net (simple lines)
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 1;
+  const netTop = centerY;
+  const netBottom = centerY + hoop.netH * scale;
+  for(let i = -4; i <= 4; i++){
+    const sx = centerX + i * (scale * 6);
+    ctx.beginPath();
+    ctx.moveTo(sx, netTop);
+    ctx.lineTo(sx + (i%2?6:-6), netBottom);
+    ctx.stroke();
+  }
+}
+
+// Draw ball and drag UI
+function drawBall() {
+  ctx.beginPath();
+  ctx.fillStyle = '#f76b1c';
+  ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI*2);
+  ctx.fill();
+  // seams (!)
+  ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, ball.r-3, 0.2, Math.PI+0.2);
+  ctx.stroke();
+}
+
+// Visualize drag arrow
+function drawDragLine() {
+  if(dragging.active && ball.held){
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.moveTo(ball.x, ball.y);
+    ctx.lineTo(dragging.curX, dragging.curY);
+    ctx.stroke();
+    // power indicator circle
+    const dx = dragging.curX - dragging.startX;
+    const dy = dragging.curY - dragging.startY;
+    const p = Math.min(40, Math.hypot(dx, dy));
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.arc(ball.x, ball.y, 10 + p*0.3, 0, Math.PI*2);
+    ctx.stroke();
+  }
+}
+
+// Main loop
+let lastFrame = performance.now();
+function loop(now){
+  const dt = (now - lastFrame) / 16.666; // ~60fps normalization
+  lastFrame = now;
+
+  // Update timer
+  const elapsed = (now - state.lastTick) / 1000;
+  if(state.running){
+    // countdown every 1s
+    const prevTime = Math.floor(state.time);
+    state.time = Math.max(0, 60 - Math.floor((now - startTime) / 1000));
+    timeEl.textContent = state.time;
+    if(state.time <= 0){
+      state.running = false;
+    }
+  }
+
+  // physics update (only when not held)
+  if(!ball.held){
+    const prevY = ball.y;
+    ball.vy += gravity * dt;
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+
+    // floor collision
+    if(ball.y + ball.r > court.floorY){
+      applyFloorCollision();
+    }
+
+    // rim collisions & scoring check
+    checkScored(prevY);
+    rimCollision();
+
+    // keep ball inside left/right bounds
+    if(ball.x - ball.r < 16) { ball.x = 16 + ball.r; ball.vx = Math.abs(ball.vx) * 0.6; }
+    if(ball.x + ball.r > canvas.clientWidth - 16) { ball.x = canvas.clientWidth - 16 - ball.r; ball.vx = -Math.abs(ball.vx) * 0.6; }
+
+    // if ball is almost stopped and near floor, reset to start after short delay
+    if(Math.abs(ball.vx) < 0.4 && Math.abs(ball.vy) < 0.6 && ball.y + ball.r >= court.floorY - 0.5){
+      // tiny timeout before reset to give realistic rest
+      if(!ball.restTimer) ball.restTimer = now;
+      else if(now - ball.restTimer > 900){
+        resetBallToStart();
+        ball.restTimer = null;
+      }
+    } else {
+      ball.restTimer = null;
+    }
+  } else {
+    // while holding: ball follows drag cur pos
+    ball.x = dragging.curX;
+    ball.y = dragging.curY;
+  }
+
+  // render
+  ctx.clearRect(0,0,canvas.clientWidth, canvas.clientHeight);
+  drawCourt();
+  drawHoop();
+  drawBall();
+  drawDragLine();
+
+  // HUD updates done separately
+  scoreEl.textContent = state.score;
+  madeEl.textContent = state.made;
+  timeEl.textContent = state.time;
+
+  // end game overlay
+  if(!state.running){
+    // dark overlay
+    ctx.fillStyle = 'rgba(5,7,12,0.6)';
+    ctx.fillRect(0,0,canvas.clientWidth, canvas.clientHeight);
+    ctx.fillStyle = '#fff';
+    ctx.font = '24px system-ui,Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('Time Up!', canvas.clientWidth/2, canvas.clientHeight/2 - 20);
+    ctx.font = '18px system-ui,Arial';
+    ctx.fillText('Final Score: ' + state.score + '  —  Made: ' + state.made, canvas.clientWidth/2, canvas.clientHeight/2 + 8);
+    ctx.font = '14px system-ui,Arial';
+    ctx.fillText('Press Restart to play again', canvas.clientWidth/2, canvas.clientHeight/2 + 36);
+    return; // stop animation loop
+  }
+
+  timerId = requestAnimationFrame(loop);
+}
+
+// Reset ball to starting position (for next attempt)
+function resetBallToStart(){
+  ball.x = court.ballStart.x;
+  ball.y = court.ballStart.y;
+  ball.vx = 0; ball.vy = 0;
+  ball.held = false;
+  inNetState.passedTop = false;
+  inNetState.scored = false;
+}
+
+// Start countdown time tracking
+let startTime = performance.now();
+state.lastTick = performance.now();
+
+// kick off
+resetGame();
+
+restartBtn.addEventListener('click', ()=>{
+  startTime = performance.now();
+  resetGame();
+});
+
+// ensure canvas visual size / CSS pixel mapping
+(function fitCanvasToContainer(){
+  const cssW = Math.min(window.innerWidth - 36, 900);
+  canvas.style.width = cssW + 'px';
+  // maintain 900x560 aspect ratio
+  canvas.style.height = Math.round(cssW * (560/900)) + 'px';
+  // recompute sizes for drawing if needed
+})();
+window.addEventListener('resize', ()=>{
+  const cssW = Math.min(window.innerWidth - 36, 900);
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = Math.round(cssW * (560/900)) + 'px';
+});
+
+// small initial visual setup for hoop coordinates relative to CSS pixels
+(function setHoopCoords(){
+  // hoop.x and hoop.y were defined relative to 900x560 canvas. They map naturally with drawing scale.
+  // Court floor mapping uses CSS coordinates in draw functions.
+})();
+
+// Adapt drawing functions to use canvas.clientWidth/clientHeight coordinates. They already do.
+</script>
+</body>
+</html>
